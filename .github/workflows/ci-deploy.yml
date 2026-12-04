@@ -12,7 +12,6 @@ concurrency:
 permissions:
   contents: read
 
-# Production Swarm builds and deploys live exclusively in williamacallahan/crawl4ai.
 jobs:
   test:
     runs-on: ubuntu-24.04
