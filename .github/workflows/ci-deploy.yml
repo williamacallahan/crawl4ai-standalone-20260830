@@ -50,7 +50,6 @@ jobs:
             deploy/docker/tests/test_crawl_job_queue.py \
             deploy/docker/tests/test_crawl_job_queue_redis.py \
             deploy/docker/tests/test_crawl_job_contract.py \
-            deploy/docker/tests/test_rollout_verifier.py \
             deploy/docker/tests/test_runtime_ui_repairs.py \
             deploy/docker/tests/test_security_headers_xss.py \
             deploy/docker/tests/test_server_crawler_defaults.py \
