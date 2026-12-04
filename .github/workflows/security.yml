@@ -50,9 +50,9 @@ jobs:
 
       - name: Build the locked server test environment
         run: |
-          uv python install 3.10
+          uv python install 3.12
           uv lock --check
-          uv sync --python 3.10 --locked --no-dev --group server --group test
+          uv sync --python 3.12 --locked --no-dev --group server --group test
 
       - name: Run security suite
         run: |
@@ -75,9 +75,9 @@ jobs:
 
       - name: Build the locked server test environment
         run: |
-          uv python install 3.10
+          uv python install 3.12
           uv lock --check
-          uv sync --python 3.10 --locked --no-dev --group server --group test
+          uv sync --python 3.12 --locked --no-dev --group server --group test
 
       - name: Default-posture gate
         run: |
