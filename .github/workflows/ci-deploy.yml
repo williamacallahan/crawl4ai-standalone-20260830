@@ -1,15 +1,18 @@
 name: CI & Deploy
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: crawl4ai-deploy
-  cancel-in-progress: false
+  group: crawl4ai-test-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+# Production Swarm builds and deploys live exclusively in williamacallahan/crawl4ai.
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -55,193 +58,3 @@ jobs:
             tests/test_async_logger_stderr.py \
             tests/test_crawl_failure_severity.py \
             tests/test_memory_cgroup.py
-
-  # Each architecture builds on a runner of that architecture. QEMU emulation is
-  # NOT viable here: the Dockerfile launches Chromium as a build-time smoke test
-  # and emulated Chromium dies with SIGSEGV.
-  build:
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner_arch: X64
-          - arch: arm64
-            runner_arch: ARM64
-    runs-on: [self-hosted, Linux, "${{ matrix.runner_arch }}", williamacallahan]
-    env:
-      IMAGE_REGISTRY: ${{ secrets.IMAGE_REGISTRY }}
-      IMAGE: ${{ secrets.IMAGE_REGISTRY }}/crawl4ai
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          clean: false
-          persist-credentials: false
-
-      # Secrets arrive via env, never interpolated into the shell line, so they
-      # cannot land in the command string or a trace.
-      - name: Registry login
-        env:
-          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
-          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
-        run: |
-          : "${IMAGE_REGISTRY:?set the IMAGE_REGISTRY secret}"
-          printf '%s' "$REGISTRY_PASS" | docker login "$IMAGE_REGISTRY" -u "$REGISTRY_USER" --password-stdin
-
-      # --provenance/--sbom off: with attestations the result is an OCI index,
-      # and `docker manifest create` refuses to nest one index inside another,
-      # which silently drops the arch from the final list.
-      - name: Build and push ${{ matrix.arch }}
-        env:
-          GIT_SHA: ${{ github.sha }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          reclaim_build_disk() {
-            # Emit IDs, not repo:tag. Each build leaves the previous run's image
-            # named but untagged; the reference filter still matches it, so the
-            # tag form pipes "<repo>:<none>" into docker rmi, which rejects it as
-            # an invalid reference and leaves ~4.9GB behind every run. The arm64
-            # runner's 51G root filesystem fills after a handful of builds.
-            docker images --filter=reference="${IMAGE}:*" --format '{{.ID}}' \
-              | xargs -r docker rmi || true
-            docker builder prune -af --filter until=10m || true
-            df -h /
-          }
-          trap reclaim_build_disk EXIT
-          # Long-lived runners can start a build with the prior run's image and
-          # cache still present. Reclaim this repo's old bytes before Chromium
-          # export needs the space; the EXIT trap performs the same cleanup after.
-          reclaim_build_disk
-
-          # Read the version from the package instead of hardcoding it. A literal
-          # here goes stale on every release bump and silently mislabels the image.
-          C4AI_VER=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' crawl4ai/__version__.py)
-          test -n "$C4AI_VER"
-          echo "building C4AI_VER=${C4AI_VER}"
-          docker build --provenance=false --sbom=false \
-            --build-arg "C4AI_VER=${C4AI_VER}" \
-            --build-arg "C4AI_GIT_SHA=${GIT_SHA}" \
-            --build-arg "SOURCE_COMMIT=${GIT_SHA}" \
-            --build-arg INSTALL_TYPE=default \
-            --build-arg ENABLE_GPU=false \
-            -t "${IMAGE}:${GIT_SHA}-${ARCH}" .
-          # Docker owns layer-transfer retries; surface its terminal failure.
-          docker push "${IMAGE}:${GIT_SHA}-${ARCH}"
-
-      # The runners are long-lived and shared; without this the Nexus credential
-      # stays in ~/.docker/config.json for whatever job lands here next.
-      - name: Drop registry credentials
-        if: always()
-        run: |
-          if [ -n "$IMAGE_REGISTRY" ]; then docker logout "$IMAGE_REGISTRY" || true; fi
-
-  merge:
-    needs: build
-    runs-on: [self-hosted, Linux, X64, williamacallahan]
-    outputs:
-      image_digest: ${{ steps.manifest.outputs.image_digest }}
-    env:
-      IMAGE_REGISTRY: ${{ secrets.IMAGE_REGISTRY }}
-      IMAGE: ${{ secrets.IMAGE_REGISTRY }}/crawl4ai
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          clean: false
-          persist-credentials: false
-
-      - name: Registry login
-        env:
-          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
-          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
-        run: |
-          : "${IMAGE_REGISTRY:?set the IMAGE_REGISTRY secret}"
-          printf '%s' "$REGISTRY_PASS" | docker login "$IMAGE_REGISTRY" -u "$REGISTRY_USER" --password-stdin
-
-      - name: Publish multi-arch manifest
-        id: manifest
-        env:
-          GIT_SHA: ${{ github.sha }}
-        run: |
-          docker manifest rm "${IMAGE}:${GIT_SHA}" 2>/dev/null || true
-          docker manifest create "${IMAGE}:${GIT_SHA}" \
-            "${IMAGE}:${GIT_SHA}-amd64" "${IMAGE}:${GIT_SHA}-arm64"
-          docker manifest push "${IMAGE}:${GIT_SHA}"
-          image_digest=$(docker buildx imagetools inspect "${IMAGE}:${GIT_SHA}" --format '{{json .Manifest.Digest}}' | tr -d '"')
-          test "${image_digest#sha256:}" != "$image_digest"
-          echo "image_digest=$image_digest" >> "$GITHUB_OUTPUT"
-
-      # A single-arch list would schedule fine and then sit Pending forever on
-      # the arm64 swarm node, so fail loudly here instead.
-      - name: Assert both architectures published
-        env:
-          GIT_SHA: ${{ github.sha }}
-        run: |
-          docker manifest inspect "${IMAGE}:${GIT_SHA}" \
-            | python3 -c 'import json,sys; a={m["platform"]["architecture"] for m in json.load(sys.stdin)["manifests"]}; print("published:",a); sys.exit(0 if {"amd64","arm64"} <= a else 1)'
-
-      - name: Drop registry credentials
-        if: always()
-        run: |
-          if [ -n "$IMAGE_REGISTRY" ]; then docker logout "$IMAGE_REGISTRY" || true; fi
-
-  deploy:
-    needs: merge
-    runs-on: [self-hosted, Linux, X64, williamacallahan, "${{ vars.CRAWL4AI_SWARM_MANAGER_LABEL }}"]
-    env:
-      IMAGE_REGISTRY: ${{ secrets.IMAGE_REGISTRY }}
-      IMAGE: ${{ secrets.IMAGE_REGISTRY }}/crawl4ai
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          clean: false
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
-        with:
-          version: "0.9.18"
-
-      - name: Build deploy env
-        run: uv sync --locked --only-group deploy
-
-      - name: Deploy through the native Swarm VIP
-        env:
-          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
-          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
-          APPLICATION_ID: ${{ secrets.DOKPLOY_APPLICATION_ID }}
-          CRAWL4AI_ELIGIBLE_NODES: ${{ secrets.CRAWL4AI_ELIGIBLE_NODES }}
-          CRAWL4AI_LLM_BASE_URL: ${{ secrets.CRAWL4AI_LLM_BASE_URL }}
-          CRAWL4AI_HEALTH_URLS: ${{ secrets.CRAWL4AI_HEALTH_URLS }}
-          CRAWL4AI_REDIS_NODE: ${{ secrets.CRAWL4AI_REDIS_NODE }}
-          CRAWL4AI_REDIS_SERVICE: ${{ secrets.CRAWL4AI_REDIS_SERVICE }}
-          IMAGE_DIGEST: ${{ needs.merge.outputs.image_digest }}
-        run: |
-          set -euo pipefail
-          export ROLLOUT_MONITOR_PATH="$RUNNER_TEMP/crawl4ai-rollout-monitor.jsonl"
-          export ROLLOUT_MONITOR_ARMED_PATH="$RUNNER_TEMP/crawl4ai-rollout-monitor.armed"
-          export ROLLOUT_MONITOR_STOP_PATH="$RUNNER_TEMP/crawl4ai-rollout-monitor.stop"
-          rm -f "$ROLLOUT_MONITOR_PATH" "$ROLLOUT_MONITOR_ARMED_PATH" "$ROLLOUT_MONITOR_STOP_PATH"
-          .venv/bin/python deploy/docker/verify_rollout.py monitor &
-          monitor_pid=$!
-          trap 'touch "$ROLLOUT_MONITOR_STOP_PATH"; wait "$monitor_pid" || true' EXIT
-          for _ in {1..30}; do
-            test -f "$ROLLOUT_MONITOR_ARMED_PATH" && break
-            kill -0 "$monitor_pid"
-            sleep 1
-          done
-          test -f "$ROLLOUT_MONITOR_ARMED_PATH"
-
-          .venv/bin/python deploy/docker/verify_rollout.py deploy
-          touch "$ROLLOUT_MONITOR_STOP_PATH"
-          wait "$monitor_pid"
-          trap - EXIT
-          .venv/bin/python deploy/docker/verify_rollout.py evidence
-
-      - name: Preserve rollout evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: crawl4ai-rollout-${{ github.sha }}
-          path: ${{ runner.temp }}/crawl4ai-rollout-monitor.jsonl
-          if-no-files-found: warn

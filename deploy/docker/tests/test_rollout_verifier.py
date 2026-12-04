@@ -547,7 +547,7 @@ def test_verify_tasks_proves_each_overlay_backend(monkeypatch):
     assert len(proof["instances"]) == 3
 
 
-def test_deploy_uses_only_stock_update_and_deploy(monkeypatch):
+def test_deploy_uses_only_stock_update_and_deploy(monkeypatch, capsys):
     state = application()
     posts = []
     events = []
@@ -604,6 +604,10 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch):
     ]
     assert "idempotencyKey" not in posts[1][1]
     assert "expectedDockerImage" not in posts[0][1]
+    summary = json.loads(capsys.readouterr().out)
+    assert summary == {"replicas": 3, "revision": REVISION}
+    assert "deploymentId" not in summary
+    assert "nodes" not in summary
 
     state = application()
     posts.clear()
@@ -666,8 +670,8 @@ def test_deploy_does_not_compensate_for_ambiguous_write(monkeypatch, fail_on):
 def test_evidence_requires_candidate_on_both_domains(monkeypatch, tmp_path):
     path = tmp_path / "evidence.jsonl"
     rows = [
-        {"ok": True, "url": url, "revision": REVISION, "instance": "one"}
-        for url in TEST_HEALTH_URLS
+        {"ok": True, "target": idx, "revision": REVISION, "instance": "one"}
+        for idx in range(len(TEST_HEALTH_URLS))
     ]
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(path))
@@ -699,4 +703,7 @@ def test_monitor_arms_only_after_both_domains_are_ready(monkeypatch, tmp_path):
     monkeypatch.setattr(rollout.time, "sleep", lambda _seconds: None)
     rollout.monitor()
     assert armed_path.exists()
-    assert len(evidence_path.read_text().splitlines()) == len(TEST_HEALTH_URLS)
+    written = [json.loads(line) for line in evidence_path.read_text().splitlines() if line]
+    assert len(written) == len(TEST_HEALTH_URLS)
+    assert [row["target"] for row in written] == list(range(len(TEST_HEALTH_URLS)))
+    assert all("url" not in row for row in written)

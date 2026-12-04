@@ -650,7 +650,10 @@ def deploy() -> None:
             raise RuntimeError("public Crawl4AI health did not converge")
     print(
         json.dumps(
-            {"deploymentId": deployment["deploymentId"], "revision": revision, **task_proof},
+            {
+                "replicas": len(task_proof.get("instances", ())),
+                "revision": revision,
+            },
             separators=(",", ":"),
         )
     )
@@ -666,12 +669,12 @@ def monitor() -> None:
     first_round = True
     with evidence.open("a") as output:
         while not stop.exists():
-            for url in expected_health_urls:
+            for idx, url in enumerate(expected_health_urls):
                 try:
                     health = _request_json(f"{url}?rollout={uuid.uuid4()}")
                     sample = {
                         "ok": _exact_health(health),
-                        "url": url,
+                        "target": idx,
                         "timestamp": time.time(),
                         "revision": health.get("revision"),
                         "instance": health.get("instance"),
@@ -679,7 +682,7 @@ def monitor() -> None:
                 except Exception as error:
                     sample = {
                         "ok": False,
-                        "url": url,
+                        "target": idx,
                         "timestamp": time.time(),
                         "error": type(error).__name__,
                     }
@@ -712,9 +715,9 @@ def evidence() -> None:
         not any(
             row.get("revision") == revision
             for row in rows
-            if row.get("url") == url
+            if row.get("target") == idx
         )
-        for url in expected_health_urls
+        for idx in range(len(expected_health_urls))
     ):
         raise RuntimeError("each public domain must observe the candidate revision")
     print(json.dumps({"publicSuccesses": len(rows), "publicFailures": 0}, separators=(",", ":")))
