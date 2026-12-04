@@ -15,14 +15,45 @@ from typing import Any
 
 import yaml
 
+def eligible_nodes() -> frozenset[str]:
+    nodes = frozenset(
+        node.strip() for node in os.environ.get("CRAWL4AI_ELIGIBLE_NODES", "").split(",") if node.strip()
+    )
+    if len(nodes) < REPLICAS:
+        raise ValueError("CRAWL4AI_ELIGIBLE_NODES must configure at least three eligible nodes")
+    return nodes
+
+
+def llm_base_url() -> str:
+    url = os.environ.get("CRAWL4AI_LLM_BASE_URL", "").strip()
+    if not url:
+        raise ValueError("CRAWL4AI_LLM_BASE_URL is required")
+    return url
+
+
+def health_urls() -> tuple[str, ...]:
+    urls = tuple(url.strip() for url in os.environ.get("CRAWL4AI_HEALTH_URLS", "").split(","))
+    if not all(urls):
+        raise ValueError("CRAWL4AI_HEALTH_URLS must contain comma-separated health URLs")
+    return urls
+
+
+def redis_service() -> str:
+    service = os.environ.get("CRAWL4AI_REDIS_SERVICE", "").strip()
+    if not service:
+        raise ValueError("CRAWL4AI_REDIS_SERVICE is required")
+    return service
+
+
+def redis_node() -> str:
+    node = os.environ.get("CRAWL4AI_REDIS_NODE", "").strip()
+    if not node:
+        raise ValueError("CRAWL4AI_REDIS_NODE is required")
+    return node
+
+
 REPLICAS = 3
-ELIGIBLE_NODES = frozenset({"haiku-4", "haiku-5", "haiku-9", "haiku-18"})
 LLM_PROVIDER = "openai/qwen3.8-27b"
-LLM_BASE_URL = "https://api.llm-gateway.iocloudhost.net/v1"
-HEALTH_URLS = (
-    "https://crawl4ai.haiku.host/health",
-    "https://crawl4ai.popos-sf0.com/health",
-)
 HEALTHCHECK = {
     "Test": ["CMD", "curl", "-f", "http://localhost:11235/health"],
     "Interval": 10_000_000_000,
@@ -41,9 +72,7 @@ TIMEOUT_SECONDS = 4_000
 # Crawl4AI's durable job queue and task state live in this one external Redis.
 # Nothing in the deploy path proved its wiring, so a lost volume, an unpinned
 # or duplicated replica, or a reintroduced appendfsync=always would first
-# surface as a production incident. The appName is immutable in Dokploy.
-REDIS_SERVICE = "crawl4ai-redis-8xt08u"
-REDIS_NODE = "haiku-18"
+# surface as a production incident. The service name comes from CRAWL4AI_REDIS_SERVICE.
 # everysec, never always: appendfsync=always was half of the 2026-08-28 fleet
 # kill, stalling every crawl behind Redis. Pinned so a console edit cannot
 # reintroduce it silently.
@@ -100,7 +129,7 @@ def _verify_llm_environment(environment: Any) -> None:
     values = _environment_values(environment)
     if values.get("LLM_PROVIDER") != LLM_PROVIDER:
         raise ValueError("LLM_PROVIDER drifted")
-    if values.get("LLM_BASE_URL") != LLM_BASE_URL:
+    if values.get("LLM_BASE_URL") != llm_base_url():
         raise ValueError("LLM_BASE_URL drifted")
     if not values.get("LLM_API_KEY", "").strip():
         raise ValueError("LLM_API_KEY is empty")
@@ -279,7 +308,9 @@ def _drain_budget_ns(environment: Any) -> int:
 def _verify_redis() -> None:
     """Prove the external Redis is still durable, pinned and single before
     rolling anything that depends on it."""
-    spec = _service_spec(REDIS_SERVICE)
+    target_service = redis_service()
+    target_node = redis_node()
+    spec = _service_spec(target_service)
     task = spec.get("TaskTemplate") or {}
     container = task.get("ContainerSpec") or {}
     if container.get("Command") != REDIS_COMMAND:
@@ -293,20 +324,20 @@ def _verify_redis() -> None:
         if int(healthcheck.get(field) or 0) < floor:
             raise ValueError(f"Crawl4AI Redis healthcheck {field} fell below its floor")
     if task.get("Placement") != {
-        "Constraints": [f"node.hostname=={REDIS_NODE}"],
+        "Constraints": [f"node.hostname=={target_node}"],
         "MaxReplicas": 1,
     }:
         raise ValueError("Crawl4AI Redis placement drifted")
     if spec.get("Mode") != {"Replicated": {"Replicas": 1}}:
         raise ValueError("Crawl4AI Redis must stay single-replica")
     running = [
-        row for row in _service_tasks(REDIS_SERVICE)
+        row for row in _service_tasks(target_service)
         if str(row.get("DesiredState", "")).lower() == "running"
     ]
     if (
         len(running) != 1
         or not str(running[0].get("CurrentState", "")).startswith("Running ")
-        or running[0].get("Node") != REDIS_NODE
+        or running[0].get("Node") != target_node
     ):
         raise RuntimeError("Crawl4AI Redis task did not converge on its pinned node")
 
@@ -382,7 +413,7 @@ def verify_route(base: str, api_key: str, application_id: str, app_name: str) ->
             raise ValueError("Dokploy route does not target the native Swarm VIP")
         if load_balancer.get("serversTransport"):
             raise ValueError("Dokploy route uses a custom transport")
-    hosts = tuple(urllib.parse.urlparse(url).hostname for url in HEALTH_URLS)
+    hosts = tuple(urllib.parse.urlparse(url).hostname for url in health_urls())
     for router in routers.values():
         rule = str(router.get("rule"))
         if (
@@ -479,7 +510,7 @@ def _verify_tasks(app_name: str, image: str, revision: str) -> dict[str, Any]:
     ):
         raise RuntimeError("Crawl4AI tasks did not converge")
     nodes = {row.get("Node") for row in current}
-    if len(nodes) != REPLICAS or not nodes <= ELIGIBLE_NODES:
+    if len(nodes) != REPLICAS or not nodes <= eligible_nodes():
         raise RuntimeError("Crawl4AI tasks are not on distinct eligible nodes")
     by_slot: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
@@ -530,6 +561,8 @@ def _verify_tasks(app_name: str, image: str, revision: str) -> dict[str, Any]:
 
 
 def deploy() -> None:
+    expected_health_urls = health_urls()
+    expected_nodes = eligible_nodes()
     base = os.environ["DOKPLOY_URL"]
     api_key = os.environ["DOKPLOY_API_KEY"]
     application_id = os.environ["APPLICATION_ID"]
@@ -548,12 +581,12 @@ def deploy() -> None:
     if _update_state(app_name) != "completed":
         raise RuntimeError("Crawl4AI already has a nonterminal Swarm update")
     _running_spec(_service_spec(app_name), baseline, baseline_labels)
-    if _eligible_nodes() != ELIGIBLE_NODES:
+    if _eligible_nodes() != expected_nodes:
         raise RuntimeError("Crawl4AI eligible-node inventory drifted")
     _verify_redis()
     verify_route(base, api_key, application_id, app_name)
     _verify_tasks(app_name, baseline, baseline_revision)
-    for url in HEALTH_URLS:
+    for url in expected_health_urls:
         if not _exact_health(_request_json(f"{url}?baseline={uuid.uuid4()}"), baseline_revision):
             raise RuntimeError("public Crawl4AI baseline is not ready")
     prior_deployments = _deployments(base, api_key, application_id)
@@ -605,11 +638,11 @@ def deploy() -> None:
     if final.get("dockerImage") != candidate or final.get("labelsSwarm") != _labels(revision):
         raise RuntimeError("foreign application metadata replaced the candidate")
     _running_spec(_service_spec(app_name), candidate, _labels(revision))
-    if _eligible_nodes() != ELIGIBLE_NODES:
+    if _eligible_nodes() != expected_nodes:
         raise RuntimeError("Crawl4AI eligible-node inventory drifted")
     task_proof = _verify_tasks(app_name, candidate, revision)
     verify_route(base, api_key, application_id, app_name)
-    for url in HEALTH_URLS:
+    for url in expected_health_urls:
         if not all(
             _exact_health(_request_json(f"{url}?verify={uuid.uuid4()}"), revision)
             for _ in range(4)
@@ -624,6 +657,7 @@ def deploy() -> None:
 
 
 def monitor() -> None:
+    expected_health_urls = health_urls()
     evidence = Path(os.environ["ROLLOUT_MONITOR_PATH"])
     armed = Path(os.environ["ROLLOUT_MONITOR_ARMED_PATH"])
     stop = Path(os.environ["ROLLOUT_MONITOR_STOP_PATH"])
@@ -632,7 +666,7 @@ def monitor() -> None:
     first_round = True
     with evidence.open("a") as output:
         while not stop.exists():
-            for url in HEALTH_URLS:
+            for url in expected_health_urls:
                 try:
                     health = _request_json(f"{url}?rollout={uuid.uuid4()}")
                     sample = {
@@ -663,6 +697,7 @@ def monitor() -> None:
 
 
 def evidence() -> None:
+    expected_health_urls = health_urls()
     rows = [
         json.loads(line)
         for line in Path(os.environ["ROLLOUT_MONITOR_PATH"])
@@ -679,7 +714,7 @@ def evidence() -> None:
             for row in rows
             if row.get("url") == url
         )
-        for url in HEALTH_URLS
+        for url in expected_health_urls
     ):
         raise RuntimeError("each public domain must observe the candidate revision")
     print(json.dumps({"publicSuccesses": len(rows), "publicFailures": 0}, separators=(",", ":")))

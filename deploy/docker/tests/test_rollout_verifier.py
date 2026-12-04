@@ -10,6 +10,23 @@ import verify_rollout as rollout
 BASELINE = "registry.example/crawl4ai@sha256:baseline"
 CANDIDATE = "registry.example/crawl4ai@sha256:candidate"
 REVISION = "a" * 40
+TEST_LLM_BASE_URL = "https://api.llm-gateway.example.com/v1"
+TEST_HEALTH_URLS = (
+    "https://crawl4ai.example.com/health",
+    "https://crawl4ai-alt.example.com/health",
+)
+TEST_ELIGIBLE_NODES = ("node-1", "node-2", "node-3", "node-4")
+TEST_REDIS_NODE = "node-4"
+TEST_REDIS_SERVICE = "crawl4ai-redis-test"
+
+
+@pytest.fixture(autouse=True)
+def _configure_rollout_env(monkeypatch):
+    monkeypatch.setenv("CRAWL4AI_ELIGIBLE_NODES", ",".join(TEST_ELIGIBLE_NODES))
+    monkeypatch.setenv("CRAWL4AI_LLM_BASE_URL", TEST_LLM_BASE_URL)
+    monkeypatch.setenv("CRAWL4AI_HEALTH_URLS", ",".join(TEST_HEALTH_URLS))
+    monkeypatch.setenv("CRAWL4AI_REDIS_NODE", TEST_REDIS_NODE)
+    monkeypatch.setenv("CRAWL4AI_REDIS_SERVICE", TEST_REDIS_SERVICE)
 
 
 def application(image=BASELINE, revision="baseline"):
@@ -21,7 +38,7 @@ def application(image=BASELINE, revision="baseline"):
         "labelsSwarm": rollout._labels(revision),
         "env": (
             f"LLM_PROVIDER={rollout.LLM_PROVIDER}\n"
-            f"LLM_BASE_URL={rollout.LLM_BASE_URL}\n"
+            f"LLM_BASE_URL={TEST_LLM_BASE_URL}\n"
             "LLM_API_KEY=secret"
         ),
         "replicas": 3,
@@ -63,7 +80,7 @@ def service_spec(image=BASELINE, revision="baseline"):
                 "Labels": rollout._labels(revision),
                 "Env": [
                     f"LLM_PROVIDER={rollout.LLM_PROVIDER}",
-                    f"LLM_BASE_URL={rollout.LLM_BASE_URL}",
+                    f"LLM_BASE_URL={TEST_LLM_BASE_URL}",
                     "LLM_API_KEY=secret",
                 ],
                 "Healthcheck": copy.deepcopy(rollout.HEALTHCHECK),
@@ -116,11 +133,11 @@ def route(
         "http": {
             "routers": {
                 "one": {
-                    "rule": "Host(`crawl4ai.haiku.host`)",
+                    "rule": "Host(`crawl4ai.example.com`)",
                     "service": "missing@internal" if wrong_router else "one",
                 },
                 "two": {
-                    "rule": "Host(`crawl4ai.popos-sf0.com`)",
+                    "rule": "Host(`crawl4ai-alt.example.com`)",
                     "service": "two",
                 },
             },
@@ -167,7 +184,7 @@ def redis_spec():
                 },
             },
             "Placement": {
-                "Constraints": [f"node.hostname=={rollout.REDIS_NODE}"],
+                "Constraints": [f"node.hostname=={TEST_REDIS_NODE}"],
                 "MaxReplicas": 1,
             },
         },
@@ -180,14 +197,14 @@ def redis_tasks(state="Running 19 hours ago", node=None):
         {
             "ID": "redis1",
             "Name": "crawl4ai-redis.1",
-            "Node": node or rollout.REDIS_NODE,
+            "Node": node or TEST_REDIS_NODE,
             "DesiredState": "Running",
             "CurrentState": state,
         },
         {
             "ID": "redis0",
             "Name": "crawl4ai-redis.1",
-            "Node": rollout.REDIS_NODE,
+            "Node": TEST_REDIS_NODE,
             "DesiredState": "Shutdown",
             "CurrentState": "Shutdown 30 hours ago",
         },
@@ -245,7 +262,7 @@ def test_redis_proof_rejects_durability_drift(monkeypatch):
     check(spec=relaxed)
 
     drifted = redis_spec()
-    drifted["TaskTemplate"]["Placement"]["Constraints"] = ["node.hostname==haiku-4"]
+    drifted["TaskTemplate"]["Placement"]["Constraints"] = ["node.hostname==node-1"]
     with pytest.raises(ValueError, match="placement"):
         check(spec=drifted)
 
@@ -258,7 +275,7 @@ def test_redis_proof_rejects_durability_drift(monkeypatch):
         check(tasks=redis_tasks(state="Preparing 2 seconds ago"))
 
     with pytest.raises(RuntimeError, match="did not converge"):
-        check(tasks=redis_tasks(node="haiku-4"))
+        check(tasks=redis_tasks(node="node-1"))
 
     second = dict(redis_tasks()[0], ID="redis2", Name="crawl4ai-redis.2")
     with pytest.raises(RuntimeError, match="did not converge"):
@@ -309,13 +326,13 @@ def test_policy_accepts_only_stock_docker_image_configuration():
 
     changed = application()
     changed["env"] = changed["env"].replace(
-        rollout.LLM_BASE_URL, "https://attacker.invalid/v1"
+        TEST_LLM_BASE_URL, "https://attacker.invalid/v1"
     )
     with pytest.raises(ValueError, match="LLM_BASE_URL"):
         rollout._policy(changed)
 
     changed = application()
-    changed["env"] += f"\nLLM_BASE_URL={rollout.LLM_BASE_URL}"
+    changed["env"] += f"\nLLM_BASE_URL={TEST_LLM_BASE_URL}"
     with pytest.raises(ValueError, match="duplicate LLM_BASE_URL"):
         rollout._policy(changed)
 
@@ -336,7 +353,7 @@ def test_running_spec_rejects_artifact_drift():
 
     changed = service_spec()
     changed["TaskTemplate"]["ContainerSpec"]["Env"].append(
-        f"LLM_BASE_URL={rollout.LLM_BASE_URL}"
+        f"LLM_BASE_URL={TEST_LLM_BASE_URL}"
     )
     with pytest.raises(ValueError, match="duplicate LLM_BASE_URL"):
         rollout._running_spec(changed, BASELINE, rollout._labels("baseline"))
@@ -477,7 +494,7 @@ def test_verify_tasks_proves_each_overlay_backend(monkeypatch):
             "DesiredState": "Running",
             "CurrentState": "Running 1m",
         }
-        for index, node in enumerate(("haiku-4", "haiku-5", "haiku-9"), 1)
+        for index, node in enumerate(("node-1", "node-2", "node-3"), 1)
     ]
     rows += [
         {
@@ -487,7 +504,7 @@ def test_verify_tasks_proves_each_overlay_backend(monkeypatch):
             "DesiredState": "Shutdown",
             "CurrentState": "Shutdown 1m",
         }
-        for index, node in enumerate(("haiku-5", "haiku-9", "haiku-18"), 1)
+        for index, node in enumerate(("node-2", "node-3", "node-4"), 1)
     ]
     runtimes = {
         f"task{index}": {
@@ -526,7 +543,7 @@ def test_verify_tasks_proves_each_overlay_backend(monkeypatch):
         ),
     )
     proof = rollout._verify_tasks("crawl4ai", CANDIDATE, REVISION)
-    assert proof["nodes"] == ["haiku-4", "haiku-5", "haiku-9"]
+    assert proof["nodes"] == ["node-1", "node-2", "node-3"]
     assert len(proof["instances"]) == 3
 
 
@@ -559,7 +576,7 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch):
     )
     monkeypatch.setattr(rollout, "_post_json", post)
     monkeypatch.setattr(rollout, "_update_state", lambda _name: "completed")
-    monkeypatch.setattr(rollout, "_eligible_nodes", lambda: rollout.ELIGIBLE_NODES)
+    monkeypatch.setattr(rollout, "_eligible_nodes", lambda: frozenset(TEST_ELIGIBLE_NODES))
     monkeypatch.setattr(rollout, "_service_spec", lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"]))
     monkeypatch.setattr(rollout, "_verify_redis", lambda: events.append("verify_redis"))
     monkeypatch.setattr(rollout, "verify_route", lambda *_args: None)
@@ -571,7 +588,7 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch):
     monkeypatch.setattr(
         rollout,
         "_verify_tasks",
-        lambda *_args: {"tasks": ["1", "2", "3"], "nodes": ["haiku-4", "haiku-5", "haiku-9"], "instances": ["a", "b", "c"]},
+        lambda *_args: {"tasks": ["1", "2", "3"], "nodes": ["node-1", "node-2", "node-3"], "instances": ["a", "b", "c"]},
     )
     monkeypatch.setattr(
         rollout,
@@ -620,7 +637,7 @@ def test_deploy_does_not_compensate_for_ambiguous_write(monkeypatch, fail_on):
     monkeypatch.setattr(rollout, "_application", lambda *_args: copy.deepcopy(state))
     monkeypatch.setattr(rollout, "_deployments", lambda *_args: [])
     monkeypatch.setattr(rollout, "_update_state", lambda _name: "completed")
-    monkeypatch.setattr(rollout, "_eligible_nodes", lambda: rollout.ELIGIBLE_NODES)
+    monkeypatch.setattr(rollout, "_eligible_nodes", lambda: frozenset(TEST_ELIGIBLE_NODES))
     monkeypatch.setattr(rollout, "_verify_redis", lambda: None)
     monkeypatch.setattr(rollout, "_service_spec", lambda _name: service_spec())
     monkeypatch.setattr(rollout, "verify_route", lambda *_args: None)
@@ -650,7 +667,7 @@ def test_evidence_requires_candidate_on_both_domains(monkeypatch, tmp_path):
     path = tmp_path / "evidence.jsonl"
     rows = [
         {"ok": True, "url": url, "revision": REVISION, "instance": "one"}
-        for url in rollout.HEALTH_URLS
+        for url in TEST_HEALTH_URLS
     ]
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(path))
@@ -674,7 +691,7 @@ def test_monitor_arms_only_after_both_domains_are_ready(monkeypatch, tmp_path):
     def ready(url, *_args):
         assert not armed_path.exists()
         calls.append(url)
-        if len(calls) == len(rollout.HEALTH_URLS):
+        if len(calls) == len(TEST_HEALTH_URLS):
             stop_path.touch()
         return health()
 
@@ -682,4 +699,4 @@ def test_monitor_arms_only_after_both_domains_are_ready(monkeypatch, tmp_path):
     monkeypatch.setattr(rollout.time, "sleep", lambda _seconds: None)
     rollout.monitor()
     assert armed_path.exists()
-    assert len(evidence_path.read_text().splitlines()) == len(rollout.HEALTH_URLS)
+    assert len(evidence_path.read_text().splitlines()) == len(TEST_HEALTH_URLS)
