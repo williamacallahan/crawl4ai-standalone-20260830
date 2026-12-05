@@ -15,33 +15,42 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    services:
-      redis:
-        image: docker.io/library/redis:7.4.11-alpine
-        ports:
-          - 6379/tcp
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           clean: false
           persist-credentials: false
 
+      # A service container cannot take a config file, so Redis starts here with
+      # one; without it Redis logs "no config file specified" on every run.
+      - name: Start Redis
+        run: |
+          docker run -d --name ci-redis -p 127.0.0.1::6379 \
+            -v "$PWD/.github/redis-ci.conf:/usr/local/etc/redis/redis.conf:ro" \
+            --health-cmd "redis-cli ping" --health-interval 2s \
+            --health-timeout 2s --health-retries 15 \
+            docker.io/library/redis:7.4.11-alpine redis-server /usr/local/etc/redis/redis.conf
+          for _ in $(seq 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' ci-redis)" = healthy ] && break
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' ci-redis)" = healthy
+          echo "REDIS_HOST_PORT=$(docker port ci-redis 6379/tcp | head -n1 | sed 's/.*://')" >> "$GITHUB_ENV"
+
+      # Each job caches under its own key: concurrent jobs sharing one key make
+      # all but one fail to save ("Unable to reserve cache").
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
         with:
           version: "0.9.18"
+          cache-suffix: unit-gate
 
       - name: Build test env
         run: uv sync --locked --no-dev --group server --group test
 
       - name: Unit gate
         env:
-          REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/0
+          REDIS_URL: redis://127.0.0.1:${{ env.REDIS_HOST_PORT }}/0
         run: |
           PYTHONPATH="$PWD:$PWD/deploy/docker" .venv/bin/python -m pytest -q --no-header \
             deploy/docker/tests/test_auth.py \
@@ -56,3 +65,9 @@ jobs:
             tests/test_async_logger_stderr.py \
             tests/test_crawl_failure_severity.py \
             tests/test_memory_cgroup.py
+
+      - name: Stop Redis
+        if: always()
+        run: |
+          if [ "${{ job.status }}" != success ]; then docker logs ci-redis || true; fi
+          docker rm --force ci-redis
